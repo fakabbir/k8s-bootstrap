@@ -9,7 +9,10 @@ else
 fi
 
 step() { printf '\n%s==> %s%s\n' "$C_BOLD$C_BLUE" "$*" "$C_RESET"; }
-info() { printf '    %s%s%s\n' "$C_DIM" "$*" "$C_RESET"; }
+# Progress goes to stderr: build.sh captures the stdout of several helpers
+# (probe_url, candidate_urls, unconverged_children) as their return value, so
+# anything informational printed there would be mistaken for data.
+info() { printf '    %s%s%s\n' "$C_DIM" "$*" "$C_RESET" >&2; }
 ok()   { printf '    %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 warn() { printf '    %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
 die()  { printf '\n%s✗ %s%s\n' "$C_RED$C_BOLD" "$*" "$C_RESET" >&2; exit 1; }

@@ -25,6 +25,7 @@ PROBE_POD=argocd-bootstrap-probe
 SKIP_INSTALL=false
 SKIP_CLUSTERS=false
 SKIP_ROOT=false
+DNS_HINT_SHOWN=false
 
 while (( $# > 0 )); do
   case $1 in
@@ -32,7 +33,7 @@ while (( $# > 0 )); do
     --skip-clusters) SKIP_CLUSTERS=true ;;
     --skip-root)     SKIP_ROOT=true ;;
     -h|--help)
-      sed -n '3,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '3,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) die "Unknown option: $1 (try --help)" ;;
   esac
@@ -98,30 +99,6 @@ start_probe_pod() {
     die "Probe pod $PROBE_POD never became ready. If $ARGOCD_CONTEXT has no internet access for image
      pulls, set PROBE_IMAGE in config/bootstrap.env to an image already present on the nodes."
   ok "probe pod ready ($PROBE_POD)"
-
-  # Argo CD is built entirely out of service DNS names, so a cluster whose DNS does
-  # not resolve produces CrashLoops three steps from here. Fail now, with the cause.
-  # A single lost reply is not a misconfiguration, so allow three attempts.
-  local attempt dns=""
-  for attempt in 1 2 3; do
-    dns=$(kubectl --context "$ARGOCD_CONTEXT" -n "$ARGOCD_NAMESPACE" exec "$PROBE_POD" -- \
-      sh -c "curl -sS -o /dev/null -w '%{exitcode}' --max-time 6 http://kubernetes.default.svc.cluster.local/" 2>/dev/null) || dns=$?
-    [[ $dns == 0 ]] && break
-    info "DNS attempt $attempt failed (curl exit $dns)"
-    sleep 3
-  done
-  if [[ $dns != 0 ]]; then
-    die "In-cluster DNS on $ARGOCD_CONTEXT cannot resolve service names (curl exit $dns), so Argo CD
-     would not reach its own repo-server. Two causes are known on laptop clusters:
-       1. NetworkPolicy. The Argo CD chart defaults global.networkPolicy.create to true, and
-          kindnet drops the DNS *replies* back to a policy-isolated pod. argocd/install/values.yaml
-          turns that off; re-enable it only with ingress allowed from kube-system on port 53.
-       2. Overlapping pod CIDRs. kind gives every cluster 10.244.0.0/16 while all clusters share
-          one docker bridge, so two coredns replicas can own the same pod IP.
-          clusters/kind/deployer.yaml gives this cluster its own range.
-     Look for policies with: kubectl --context $ARGOCD_CONTEXT get networkpolicy -A"
-  fi
-  ok "in-cluster DNS resolves service names"
 }
 
 probe_pod_ready() {
@@ -131,8 +108,35 @@ probe_pod_ready() {
 
 probe_write() {
   # probe_write <remote-path> <content-on-stdin>
-  kubectl --context "$ARGOCD_CONTEXT" -n "$ARGOCD_NAMESPACE" \
-    exec -i "$PROBE_POD" -- sh -c "cat > $1"
+  #
+  # kubectl exec -i can return before the remote cat has finished flushing, so the
+  # file is confirmed by size rather than trusted. The content is buffered first
+  # because re-running exec on an already-drained stdin would truncate the file that
+  # the first attempt wrote correctly.
+  local path=$1 content attempt size want
+  content=$(cat)
+  want=$(( ${#content} + 1 ))
+  for attempt in 1 2 3; do
+    # $(cat) drops the trailing newline; put it back so a PEM is not left unterminated.
+    printf '%s\n' "$content" | kubectl --context "$ARGOCD_CONTEXT" -n "$ARGOCD_NAMESPACE" \
+      exec -i "$PROBE_POD" -- sh -c "cat > $path"
+    size=$(probe_file_bytes "$path")
+    if [[ $size == "$want" ]]; then
+      info "staged $path ($size bytes)"
+      return 0
+    fi
+    info "$path read back as $size bytes, expected $want (attempt $attempt)"
+    sleep 1
+  done
+  die "Could not stage $path inside $PROBE_POD."
+}
+
+# probe_file_bytes <remote-path> -> echoes the size, 0 when the file is missing
+probe_file_bytes() {
+  local size
+  size=$(kubectl --context "$ARGOCD_CONTEXT" -n "$ARGOCD_NAMESPACE" \
+    exec "$PROBE_POD" -- sh -c "wc -c < $1" 2>/dev/null | tr -d '[:space:]')
+  printf '%s\n' "${size:-0}"
 }
 
 # probe_url <cluster-name> <url> -> echoes Verified | Insecure | AuthRejected | Unreachable
@@ -142,27 +146,57 @@ probe_write() {
 # silently register the cluster with tlsClientConfig.insecure. Each address gets two
 # attempts before it is written off.
 probe_url() {
-  local name=$1 url=$2 attempt http exit
+  local name=$1 url=$2 attempt http exit detail=""
   for attempt in 1 2; do
+    # `|| true` because read returns non-zero when the line has no trailing newline,
+    # which curl's -w output never has, and set -e would take that as a fatal error.
     read -r http exit < <(kubectl --context "$ARGOCD_CONTEXT" -n "$ARGOCD_NAMESPACE" exec "$PROBE_POD" -- \
-      sh -c "curl -sS -o /dev/null -w '%{http_code} %{exitcode}' --max-time 12 --cacert /tmp/${name}.ca.pem -H @/tmp/${name}.hdr '$url/version'" 2>/dev/null)
+      sh -c "curl -sS -o /dev/null -w '%{http_code} %{exitcode}' --max-time 12 --cacert /tmp/${name}.ca.pem -H @/tmp/${name}.hdr '$url/version'" 2>/dev/null) || true
     case "${exit:-failed}" in
       0)
         case $http in
           200) echo Verified; return 0 ;;
           401|403) echo AuthRejected; return 0 ;;
+          *) detail="answered HTTP $http" ;;
         esac ;;
+      7)
+        # Nothing listens on that port. Retrying cannot change a refused connection,
+        # and the next candidate address is usually the right one.
+        info "$url refused the connection"
+        echo Unreachable; return 0 ;;
       60|35|51|77)
         # Certificate or hostname verification failed. Confirm the address itself
         # answers with verification off before calling it insecure-only.
         read -r http exit < <(kubectl --context "$ARGOCD_CONTEXT" -n "$ARGOCD_NAMESPACE" exec "$PROBE_POD" -- \
-          sh -c "curl -sS -o /dev/null -w '%{http_code} %{exitcode}' --max-time 12 -k '$url/version'" 2>/dev/null)
-        [[ ${exit:-failed} == 0 ]] && { echo Insecure; return 0; } ;;
+          sh -c "curl -sS -o /dev/null -w '%{http_code} %{exitcode}' --max-time 12 -k '$url/version'" 2>/dev/null) || true
+        [[ ${exit:-failed} == 0 ]] && { echo Insecure; return 0; }
+        detail="curl exit $exit with verification, and the unverified retry did not connect either" ;;
+      *) detail="curl exit $exit" ;;
     esac
-    info "$url attempt $attempt inconclusive (http=${http:-none} curl_exit=${exit:-none})"
+    info "$url attempt $attempt inconclusive ($detail)"
     sleep 3
   done
   echo Unreachable
+}
+
+# Shown once, when Argo CD's own error says a DNS lookup timed out. Argo CD is a Go
+# program, so its failures are the ones worth reacting to; probing DNS with a musl
+# based curl pod gave false alarms on this machine while Argo CD worked fine.
+maybe_dns_hint() {
+  [[ $DNS_HINT_SHOWN == true ]] && return 0
+  case $1 in
+    *"i/o timeout"* | *":53"*)
+      DNS_HINT_SHOWN=true
+      warn "That is in-cluster DNS on $ARGOCD_CONTEXT failing, not this repository. Two causes are
+     known on laptop clusters:
+       1. NetworkPolicy: the argo-cd chart defaults global.networkPolicy.create to true, and kindnet
+          then drops the DNS *replies* back to a policy-isolated pod, so nothing resolves.
+          argocd/install/values.yaml turns it off; re-enable it only with ingress allowed from
+          kube-system on port 53.  Check: kubectl --context $ARGOCD_CONTEXT get networkpolicy -A
+       2. Overlapping pod CIDRs: every kind cluster joins one docker bridge and defaults to
+          10.244.0.0/16, so two clusters can hand out the same pod IP. clusters/kind/deployer.yaml
+          keeps $ARGOCD_CONTEXT on its own range." ;;
+  esac
 }
 
 # --- member cluster registration ---------------------------------------------
@@ -223,7 +257,7 @@ register_cluster() {
      Find an address for that API server that works from inside $ARGOCD_CONTEXT,
      set it as the 4th field of MANAGED_CLUSTERS in config/bootstrap.env, and re-run."
 
-  render_cluster_secret "$name" "$chosen" "$mode" "$token" "$ca"
+  render_cluster_secret "$name" "$chosen" "$mode" "$token" "$ca" "$env_label"
   if [[ $mode == insecure ]]; then
     warn "cluster '$name' registered with tlsClientConfig.insecure: the API certificate has no
      subjectAltName matching $chosen, so Argo CD cannot verify it. Fine locally, not for real clusters."
@@ -232,7 +266,7 @@ register_cluster() {
 }
 
 render_cluster_secret() {
-  local name=$1 url=$2 mode=$3 token=$4 ca=$5 tls out
+  local name=$1 url=$2 mode=$3 token=$4 ca=$5 env_label=$6 tls out
   if [[ $mode == insecure ]]; then
     tls='{"insecure":true}'
   else
@@ -246,6 +280,7 @@ render_cluster_secret() {
     --arg server "$url" \
     --arg token "$token" \
     --arg tls "$tls" \
+    --arg env "$env_label" \
     '{
       apiVersion: "v1",
       kind: "Secret",
@@ -254,7 +289,8 @@ render_cluster_secret() {
         namespace: $ns,
         labels: {
           "argocd.argoproj.io/secret-type": "cluster",
-          "app.kubernetes.io/part-of": "argocd"
+          "app.kubernetes.io/part-of": "argocd",
+          env: $env
         }
       },
       type: "Opaque",
@@ -354,6 +390,7 @@ wait_for_application() {
     [[ $state == "Synced/Healthy" ]] && return 0
     problem=$(application_diagnostics "$app")
     info "$app ${state:-no-status-yet}${problem:+  ($problem)}"
+    maybe_dns_hint "$problem"
     waited=$((waited + 15))
     (( waited >= timeout )) && return 1
     sleep 15
@@ -368,22 +405,27 @@ child_applications() {
 
 apps_generated() { [[ -n "$(child_applications)" ]]; }
 
-# Child Applications that are not yet Synced and Healthy, as "name status" pairs.
+# Child Applications that are not yet Synced and Healthy, one name per line.
 unconverged_children() {
   kubectl --context "$ARGOCD_CONTEXT" -n "$ARGOCD_NAMESPACE" \
     get applications.argoproj.io -o json 2>/dev/null | jq -r '
-      [.items[] | select(.metadata.name != "argocd-root")
-       | select((.status.sync.status // "") != "Synced" or (.status.health.status // "") != "Healthy")
-       | .metadata.name + " " + (.status.sync.status // "?") + "/" + (.status.health.status // "?")]
-      | join(", ")'
+      .items[] | select(.metadata.name != "argocd-root")
+      | select((.status.sync.status // "") != "Synced" or (.status.health.status // "") != "Healthy")
+      | .metadata.name'
 }
 
 wait_for_children() {
-  local timeout=$1 waited=0 out
+  local timeout=$1 waited=0 names="" name problem
   while true; do
-    out=$(unconverged_children)
-    [[ -z $out ]] && return 0
-    info "waiting on: $out"
+    while IFS= read -r name; do
+      [[ -n $name ]] && names+="$name "
+    done < <(unconverged_children)
+    [[ -z $names ]] && return 0
+    for name in $names; do
+      problem=$(application_diagnostics "$name")
+      info "waiting on $name${problem:+  ($problem)}"
+      maybe_dns_hint "$problem"
+    done
     waited=$((waited + 15))
     (( waited >= timeout )) && return 1
     sleep 15

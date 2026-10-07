@@ -1,21 +1,21 @@
-# Argo CD bootstrap for deployer → dev + orbstack
+# Argo CD bootstrap: deployer → dev + orbstack
 
-One command installs Argo CD on the **deployer** cluster and connects it to two
-member clusters, so app deployments to development and production happen through
-Git only.
+One command installs Argo CD on the **deployer** cluster and connects it to the
+development and production clusters, so every deployment to those two happens
+through Git.
 
 ```
-                 ┌───────────────────────────────┐
-   git push ───► │  github.com/fakabbir/          │
-                 │  k8s-bootstrap (this repo)     │
-                 └───────────────┬───────────────┘
+                 ┌────────────────────────────────┐
+   git push ───► │ github.com/fakabbir/           │
+                 │ k8s-bootstrap  (this repo)      │
+                 └───────────────┬────────────────┘
                                  │ cloned over HTTPS by repo-server
                                  ▼
-   kind-deployer   ══ Argo CD ══  application-controller, repo-server,
-   (control plane)                server, applicationset-controller
+   kind-deployer  ══ Argo CD ══  server, repo-server, application-controller,
+   (control plane)               applicationset-controller
               │
-              ├──► dev-cluster     (kubectl context kind-dev)     development
-              └──► orbstack-prod   (kubectl context orbstack)     production
+              ├──► dev-cluster     (kubectl context kind-dev)   development
+              └──► orbstack-prod   (kubectl context orbstack)   production
 ```
 
 | Role | kubectl context | Argo CD cluster name | Project |
@@ -24,24 +24,23 @@ Git only.
 | Development | `kind-dev` | `dev-cluster` | `dev` |
 | Production | `orbstack` | `orbstack-prod` | `prod` |
 
-Everything below `argocd/applications/` is synced by Argo CD itself through the
-`argocd-root` app-of-apps, so projects and ApplicationSets follow Git after the
-first bootstrap. `build.sh` only needs to be re-run for cluster changes.
+Only `build.sh` touches the clusters directly, and only for the two things Argo CD
+cannot bootstrap itself: installing itself, and registering cluster credentials.
+Everything below `argocd/applications/` is reconciled from GitHub by the
+`argocd-root` app-of-apps, so projects and ApplicationSets follow Git from then on.
 
 ## Prerequisites
 
-- `kubectl`, `helm`, `jq`, `git`, and `base64` on the laptop; bash 3.2 or newer
-  (macOS default works).
-- The three contexts above already in `~/.kube/config`, answering
-  `kubectl cluster-info`.
-- This folder pushed to `https://github.com/fakabbir/k8s-bootstrap.git` on `main`.
-  The repo must be **public**, or configured as a credential'd repository
-  (see [Private repo](#private-repo-instead-of-public)).
-- Argo CD's images pullable from the deployer cluster. A brand new kind cluster
-  pulls ~250 MB, which is the slowest part of the first run.
+- `kubectl`, `helm`, `jq`, `git`, `base64`; bash 3.2+ (the macOS default works).
+- The three contexts above present and answering. `kind-deployer` needs its own
+  pod CIDR — see [clusters/kind/deployer.yaml](clusters/kind/deployer.yaml).
+- This folder pushed to `github.com/fakabbir/k8s-bootstrap` on `main`, **public**,
+  or private with a credentials Secret added as described in
+  [Troubleshooting](#troubleshooting).
+- The deployer cluster able to pull Argo CD's images (~250 MB on a brand new kind
+  node; the first run spends most of its time doing this).
 
-Nothing is installed by this script outside Kubernetes: no argocd CLI, no helm
-plugin, no cluster creation.
+No argocd CLI, no helm plugin, and no kubeconfig copying.
 
 ## Quick start
 
@@ -53,241 +52,263 @@ git add -A && git commit -m "Argo CD bootstrap" && git push -u origin main
 ./build.sh
 ```
 
-Then open the UI:
+Re-runnable and idempotent: `helm upgrade --install`, `kubectl apply`, and
+existing service account tokens are reused instead of rotated.
 
-```bash
-kubectl --context kind-deployer -n argocd port-forward svc/argocd-server 8080:80
-# http://localhost:8080  —  admin / password printed by build.sh
-```
-
-Expected at the end of `./build.sh`:
+When it finishes you should see exactly this (addresses vary with your cluster):
 
 ```
 ==> Result
   Clusters known to Argo CD
-    dev-cluster      https://192.168.107.3:6443
-    orbstack-prod    https://192.168.139.2:26443
+    dev-cluster  https://192.168.107.3:6443
+    orbstack-prod  https://192.168.139.2:26443
 
   Applications (name / project / destination / sync / health)
-    argocd-root   argocd-system    <none>         Synced  Healthy
-    dev-demo-app  dev              dev-cluster    Synced  Healthy
-    prod-demo-app prod             orbstack-prod  Synced  Healthy
+    argocd-root     argocd-system   <none>          Synced   Healthy
+    dev-demo-app    dev             dev-cluster     Synced   Healthy
+    prod-demo-app   prod            orbstack-prod   Synced   Healthy
 ```
 
-Re-run any time; every step is idempotent and existing service account tokens are
-reused rather than rotated.
+and the workloads are really there:
+
+```bash
+kubectl --context kind-dev  -n demo get deploy demo-app   # 1/1, DEPLOY_ENV=development
+kubectl --context orbstack  -n demo get deploy demo-app   # 2/2, DEPLOY_ENV=production
+```
+
+### Open the UI
+
+```bash
+kubectl --context kind-deployer -n argocd port-forward svc/argocd-server 8080:80
+```
+
+http://localhost:8080 — username `admin`, password printed by `build.sh`, or:
+
+```bash
+kubectl --context kind-deployer -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath='{.data.password}' | base64 -d
+```
 
 ## What build.sh does
 
-1. **Preflight** — required binaries, all three contexts reachable, and the
-   `main` branch of `GIT_REPO` visible. Fails here rather than half-installing.
-2. **Install** — `helm upgrade --install` of `argo/argo-cd` (pinned version,
-   values in `argocd/install/values.yaml`), waits for each component's rollout.
-3. **Probe pod** — starts a throwaway `curl` pod in the deployer cluster and
-   checks that in-cluster DNS resolves service names. Argo CD is made of service
-   DNS names, so this catches a broken cluster before three CrashLoops do.
+1. **Preflight** — binaries, all three contexts, and `GIT_REPO`'s branch visible.
+   Fails here rather than half-installing.
+2. **Install** — pinned `argo-cd` chart over OCI with `argocd/install/values.yaml`,
+   then waits per component so a slow first-run image pull is visible rather than
+   a silent helm timeout.
+3. **Probe pod** — a throwaway `curl` pod on the deployer cluster, which is the only
+   honest way to test what Argo CD can reach: from inside the cluster, not from the
+   laptop.
 4. **Register each member cluster** — applies `argocd/clusters/manager-rbac.yaml`
-   into it, reads the long-lived `argocd-manager` token, then probes candidate
-   API addresses from inside the deployer cluster and applies a cluster Secret
-   for whichever one authenticates. The rendered Secret lands in `.work/clusters/`
-   (gitignored) because it carries a token.
-5. **Apply the GitOps layer** — `AppProject argocd-system` then the `argocd-root`
-   Application, waits for Synced/Healthy, then waits for the Applications
-   generated by the ApplicationSets to be Synced/Healthy too.
-6. **Report** — clusters, applications, and UI credentials.
+   into it, reads the long-lived `argocd-manager` token, probes candidate API
+   addresses from inside the deployer cluster with that token and CA, then applies
+   a cluster Secret for the address that authenticates. Rendered Secrets land in
+   `.work/clusters/`, which is gitignored because they hold tokens.
+5. **GitOps layer** — applies `AppProject argocd-system` and the `argocd-root`
+   Application, then waits for argocd-root and for the Applications the
+   ApplicationSets generate, printing each one's status plus Argo CD's own error
+   text while it waits. When that error is a DNS lookup timeout, the two causes
+   this repository actually ran into are explained on the spot.
+6. **Report** — clusters, Applications, UI credentials.
 
 Flags: `--skip-install`, `--skip-clusters`, `--skip-root`, `--help`.
+Knobs: [`config/bootstrap.env`](config/bootstrap.env).
 
 ## Folder map
 
 ```
-build.sh                            bootstrap entry point
-config/bootstrap.env                contexts, cluster names, chart version, timeouts
-clusters/kind/deployer.yaml         kind config: why the deployer needs its own pod CIDR
-argocd/install/values.yaml          Helm values for the Argo CD control plane
-argocd/bootstrap/                   applied once by build.sh
-  project-argocd-system.yaml        project allowed to manage Argo CD's own config
-  root-app.yaml                     app-of-apps → argocd/applications
-argocd/applications/                synced by argocd-root from GitHub
-  project-dev.yaml project-prod.yaml
-  applicationset-dev.yaml applicationset-prod.yaml
+build.sh                          bootstrap entry point
+config/bootstrap.env              contexts, cluster names, chart version, timeouts
+scripts/lib.sh                    logging and the poll helper build.sh sources
+clusters/kind/deployer.yaml       kind config; why this cluster needs its own pod CIDR
+argocd/install/values.yaml        Helm values for the Argo CD control plane
+argocd/bootstrap/                 applied once by build.sh
+  project-argocd-system.yaml      project allowed to manage Argo CD's own config
+  root-app.yaml                   app-of-apps pointing at argocd/applications
+argocd/applications/              reconciled from GitHub by argocd-root
+  project-dev.yaml  project-prod.yaml
+  applicationset-dev.yaml  applicationset-prod.yaml
 argocd/clusters/
-  manager-rbac.yaml                 SA + cluster-admin binding + token secret, applied
-                                    into every member cluster
-  cluster-secret.example.yaml       shape of the generated cluster record
-apps/base/                          the sample workload (Namespace, Deployment, Service)
-apps/overlays/{dev,prod}/<app>/     one directory = one Application on that cluster
-.work/                              generated cluster Secrets, gitignored
+  manager-rbac.yaml               SA + cluster-admin binding + token Secret, applied
+                                  into every member cluster
+  cluster-secret.example.yaml     shape of the generated cluster record
+apps/base/all.yaml                sample workload: Namespace, Deployment, Service
+apps/base/kustomization.yaml
+apps/overlays/{dev,prod}/demo-app/  one directory = one Application on that cluster
+.work/                            generated cluster Secrets; gitignored
 ```
 
-## Reaching the member clusters from a laptop stack
+## How the member clusters are reached
 
-This is the part that does not work by copy-pasting a kubeconfig, and it is what
-`build.sh` figures out for you.
+Copying a kubeconfig does not work here, which is why `build.sh` discovers the
+address instead of trusting one. A pod inside `kind-deployer` cannot use either
+local cluster's kubeconfig URL:
 
-A pod inside `kind-deployer` cannot use the member cluster's kubeconfig address,
-because both local runtimes publish their API on the laptop:
+- kind publishes its API as `127.0.0.1:<random-port>` on the laptop, and `127.0.0.1`
+  inside a pod is the pod itself.
+- OrbStack publishes production as `127.0.0.1:26443`; on its machine IP `192.168.139.2`
+  nothing listens on `6443` at all (connection refused), only on the forwarded `26443`.
 
-- kind publishes the API as `127.0.0.1:<random-port>` on the host. From a pod,
-  `127.0.0.1` is the pod itself.
-- OrbStack publishes it as `127.0.0.1:26443`, and its cluster IP `192.168.139.2`
-  has nothing listening on `6443` — the port only exists on the laptop.
-
-So the real addresses are the node IPs on the shared `kind` docker bridge:
+The addresses that work from inside the deployer cluster are the node IPs on the
+shared docker bridge:
 
 ```
-dev-cluster    https://192.168.107.3:6443     node IP, API on its normal port
-orbstack-prod  https://192.168.139.2:26443    machine IP, forwarded port from kubeconfig
+dev-cluster     https://192.168.107.3:6443      node IP, API on its normal port
+orbstack-prod   https://192.168.139.2:26443     machine IP, forwarded port from kubeconfig
 ```
 
-`candidate_urls()` in build.sh derives exactly these from `kubectl get nodes`
-plus the port in the kubeconfig, then lets the probe pod try them with the real
-token and CA. Which address wins is recorded in `.work/clusters/<name>.json`, and
-`argocd/clusters/cluster-secret.example.yaml` documents the shape. If you would
-rather pin one, put it in the 4th field of `MANAGED_CLUSTERS`.
+`candidate_urls()` derives both shapes — node IP with port 6443, then node IP with
+whatever port the kubeconfig uses — and `probe_url()` tries them from the probe pod
+with the real CA and token, classifying the result as Verified, Insecure,
+AuthRejected or Unreachable. Certificate verification is preferred; a cluster is
+only registered with `tlsClientConfig.insecure` when its certificate genuinely has
+no SAN matching the address, and build.sh warns loudly when it does.
 
-Both of those IPs are ephemeral (kind reassigns them when a cluster is
-recreated), which is why the AppProjects and ApplicationSets refer to clusters by
-**name** (`dev-cluster`, `orbstack-prod`) and never by URL. Re-running `build.sh`
-after a cluster recreation re-points the names at the new addresses.
-
-### If a cluster ends up registered as `insecure`
-
-Argo CD verifies the member API certificate against the address it connects to.
-`192.168.139.2` is an IP SAN on the OrbStack certificate, so verification works
-here. If an address has no matching SAN, build.sh registers it with
-`tlsClientConfig.insecure: true` and prints a warning. That is acceptable on a
-laptop and not acceptable on a real cluster — fix the address or the certificate
-instead.
+Both IPs change when a kind cluster is recreated, which is exactly why the
+AppProjects and ApplicationSets reference clusters by **name** (`dev-cluster`,
+`orbstack-prod`) and never by URL. Re-running `build.sh` re-points the names.
 
 ## Day 2
 
-**Add a workload to development**
+**Ship a new workload to development**
 
 ```bash
 mkdir -p apps/overlays/dev/api
-$EDITOR apps/overlays/dev/api/kustomization.yaml   # resources: ../../../base  + patches
+# kustomization.yaml with `resources: [../../../base]` plus whatever patches you want
 git add apps/overlays/dev/api && git commit -m "Add api to dev" && git push
 ```
 
-The `dev-workloads` ApplicationSet notices the new directory within its poll
-interval and creates `dev-api`, no Argo CD manifest changes needed. Any directory
-under `apps/overlays/prod/` does the same on production.
+The `dev-workloads` ApplicationSet discovers the directory and creates the
+`dev-api` Application — about 2.5 minutes on the default poll cycle, measured. No
+Argo CD manifest changes. Any directory under `apps/overlays/prod/` does the same
+on production.
 
-**Promote to production** — copy or merge the change into
-`apps/overlays/prod/<app>/` and push. Both ApplicationSets track `main`, so
-promotion is a Git operation. To get a real PR gate, point the dev ApplicationSet
-at a `develop` branch and the prod one at `main`.
+**Promote to production** — merge the change into `apps/overlays/prod/<app>/` and
+push. Both ApplicationSets track `main`, so promotion is a Git operation. For a
+real PR gate, point the dev ApplicationSet at a `develop` branch and leave prod on
+`main`.
+
+**Delete an app** — remove its directory and push; the ApplicationSet deletes the
+Application and Argo CD prunes its resources (verified both directions with a
+temporary app).
 
 **Check state without the UI**
 
 ```bash
-kubectl --context kind-deployer -n argocd get applications
-kubectl --context kind-deployer -n argocd get applicationsets
+kubectl --context kind-deployer -n argocd get applications,appprojects,applicationsets
 kubectl --context kind-deployer -n argocd get secret -l argocd.argoproj.io/secret-type=cluster
 ```
 
 **Change the Argo CD install** — edit `argocd/install/values.yaml`, then
 `./build.sh --skip-clusters --skip-root`.
 
-**Add a third cluster** — append a line to `MANAGED_CLUSTERS`, add an AppProject
-and ApplicationSet for it under `argocd/applications/`, and re-run `./build.sh`.
+**Add a third cluster** — append a line to `MANAGED_CLUSTERS` in
+`config/bootstrap.env`, add an AppProject and ApplicationSet under
+`argocd/applications/`, re-run `./build.sh`. Nothing about its IP needs to be known
+in advance.
 
 ## Troubleshooting
 
-**`argocd-repo-server` CrashLoops, or `dns: ... i/o timeout` in an Application**
-In-cluster DNS on the deployer cluster is broken. With kind this is almost always
-two clusters sharing the `kind` docker network with the same pod CIDR — kind's
-default is `10.244.0.0/16` for every cluster, so two coredns replicas can both
-own `10.244.0.3`. Give each cluster its own range
-(`clusters/kind/deployer.yaml` uses `10.245.0.0/16` and service subnet
-`10.97.0.0/16`) and recreate it:
+**Every Application is stuck at status `Unknown`, or `argocd-repo-server`
+CrashLoops, with `lookup argocd-repo-server on <dns-ip>:53: i/o timeout`**
+In-cluster DNS on the deployer cluster is not answering, so Argo CD cannot reach
+its own repo-server. `build.sh` prints this guidance the moment it sees that error
+text, and two causes were found on this machine:
 
-```bash
-kind delete cluster --name deployer
-kind create cluster --config clusters/kind/deployer.yaml
-./build.sh
-```
+1. **NetworkPolicy** (the one that actually bit). The `argo-cd` chart defaults
+   `global.networkPolicy.create` to `true`, creating ingress-only policies that
+   allow just the metrics port. kindnet then drops the DNS *responses* returning
+   to those pods — it treats a reply as unsolicited ingress instead of
+   conntrack-established traffic — so every name, internal and external, times out
+   while unrelated namespaces resolve instantly. `values.yaml` sets it to `false`.
+   To re-enable it, allow ingress from `kube-system` on port 53 as well.
+   Diagnose: `kubectl --context kind-deployer get networkpolicy -A`, delete them,
+   and DNS should recover within seconds.
+2. **Overlapping pod CIDRs.** Every kind cluster joins the same `kind` docker
+   bridge and defaults to pod CIDR `10.244.0.0/16`, so two clusters can hand the
+   same IP to different pods. `clusters/kind/deployer.yaml` puts this cluster on
+   `10.245.0.0/16` with service subnet `10.97.0.0/16`. Keep the docker bridge
+   *shared*: Argo CD reaches member clusters through their node IPs, which only
+   works while everything is on one bridge.
 
-Do not put the clusters on separate docker networks instead: Argo CD reaches the
-member clusters through their node IPs on the shared bridge, which is what makes
-the whole local setup work.
+Debugging note, because it wastes time: **which client you test with changes the
+answer.** The musl resolver in `curlimages/curl` fails on cluster-local names here
+even while Argo CD's Go resolver answers them in single-digit milliseconds, so a
+curl-based DNS preflight produced false alarms. Trust Argo CD's own error text, or
+probe with a Go client.
 
 **`Argo CD could not reach <ctx> on any candidate address`**
-The probe pod tried each derived address from inside the deployer cluster and none
-answered. Check the mapping in [Reaching the member
-clusters](#reaching-the-member-clusters-from-a-laptop-stack), find a working
-address, and set it as the 4th field of `MANAGED_CLUSTERS` in
-`config/bootstrap.env`. Common causes: the member cluster is not running, its API
-is only bound to the laptop's loopback, or a VPN/firewall blocks the bridge.
+Every probe came back Unreachable. Re-read [How the member clusters are
+reached](#how-the-member-clusters-are-reached), confirm the cluster is running and
+its API is reachable from a *pod*, then pin a working address as the 4th field of
+`MANAGED_CLUSTERS`. A firewall or VPN blocking the docker bridge is the usual cause.
 
 **`answers but rejected the argocd-manager token`**
-The address is fine; the RBAC is not. `argocd/clusters/manager-rbac.yaml` did not
-apply cleanly, or the token secret predates the SA. Check
-`kubectl --context <ctx> -n argocd get sa,secret` and, if the token is stale,
-delete `argocd-manager-token` and re-run `./build.sh --skip-install --skip-root`.
+Address fine, RBAC not. Re-apply `argocd/clusters/manager-rbac.yaml` in that
+cluster; if the token predates the ServiceAccount, delete `argocd-manager-token`
+from its `argocd` namespace and re-run `./build.sh --skip-install --skip-root`.
 
-**`argocd-root` stuck `Unknown` with a project or resource error**
-The project whitelists are explicit. `argocd-system` only allows `AppProject` and
-`ApplicationSet` in the `argocd` namespace, so a new kind of object under
-`argocd/applications/` needs a matching whitelist entry. Note that Argo CD 3.5
-whitelist entries take one `{group, kind}` per item (`kind: '*'` globs allowed),
-and `spec.syncPolicy.retry.backoff.factor` is an integer, not a string.
+**An Application stays `OutOfSync` with no diff you can see**
+Argo CD compares against what the API server *persisted*. Fields equal to their
+default are not stored, so declaring them in Git leaves a permanent diff —
+`orphanizeResources: false` did exactly that here. Check with
+`kubectl --context kind-deployer -n argocd get application <name> -o json | jq '.status.resources'`.
 
-**Application is OutOfSync after a push but nothing happens**
-Argo CD polls Git every ~3 minutes. Force it from the UI, or delete the
-Application's status refresh annotation:
-`kubectl --context kind-deployer -n argocd patch application <name> --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"normal"}}}'`.
+**`unknown field "spec.namespaceResourceWhitelist[0].resources"` or
+`backoff.factor ... must be of type integer`**
+Argo CD 3.5 schemas differ from older tutorials: project whitelists take one
+`{group, kind}` per entry (globs like `kind: '*'` allowed), and
+`syncPolicy.retry.backoff.factor` is an integer, not a string.
 
-**A private repo instead of public**
-The manifests use the anonymous HTTPS URL. For a private repo, keep that URL and
-add credentials as a declarative repository Secret — either an HTTPS PAT or an SSH
-deploy key:
+**Helm fails with `context deadline exceeded` during the very first install**
+The cluster is still pulling Argo CD's images. `build.sh` waits per component with
+`INSTALL_TIMEOUT` (900s) instead, so raise that if your connection is slower.
+
+**The repo is private**
+The manifests use the anonymous HTTPS URL. Keep it and add a credentials Secret
+instead — Argo CD matches it by URL:
 
 ```bash
 kubectl --context kind-deployer -n argocd create secret generic repo-k8s-bootstrap \
-  --from-literal=type=git --from-literal=url=https://github.com/fakabbir/k8s-bootstrap.git \
+  --from-literal=type=git \
+  --from-literal=url=https://github.com/fakabbir/k8s-bootstrap.git \
   --from-literal=username=x-access-token --from-literal=password=<PAT> \
-  --from-literal=project=argocd-system \
   --label argocd.argoproj.io/secret-type=repository
 ```
 
-Then add `repo-k8s-bootstrap` to `.work`-style hygiene: it holds a credential, so
-never commit it. For SSH, generate a dedicated key, add the public half as a
-repository deploy key with read access, and put `sshPrivateKey` in the same Secret
-with `--from-literal=url=git@github.com:fakabbir/k8s-bootstrap.git`.
+Never commit it. For SSH, generate a dedicated key, add the public half as a
+repository deploy key with read access, and store `sshPrivateKey` the same way.
 
 ## Security notes
 
-- **`argocd-manager` is bound to `cluster-admin`** in both member clusters, which
-  is what lets Argo CD create Namespaces and read every app namespace. Narrow it
-  by binding a custom ClusterRole; `argocd/clusters/manager-rbac.yaml` is the only
+- **`argocd-manager` is bound to `cluster-admin`** in both member clusters, which is
+  what lets Argo CD create Namespaces and manage app namespaces. Narrow it by
+  binding a custom ClusterRole — `argocd/clusters/manager-rbac.yaml` is the only
   place to change.
-- **Tokens never enter Git.** They live in `.work/clusters/` (`chmod 600`) and in
-  the cluster Secret on the deployer. `.work/` is gitignored; delete it when done.
-- **The token does not expire** (static service account token Secret), which is
-  why re-running the bootstrap is cheap. Rotate by deleting `argocd-manager-token`
-  in the member cluster and re-running.
-- **Argo CD UI is ClusterIP only**, reached by `port-forward`, with
-  `server.insecure=true` so the forwarded endpoint is plain HTTP on a laptop
-  network. Put TLS and a real SSO (re-enable `dex`) in front of it anywhere else.
-- **`argocd-root` runs with `prune: true`**, so deleting a file under
-  `argocd/applications/` and pushing deletes the project or ApplicationSet — and
-  with an ApplicationSet, everything it generated.
+- **Tokens never enter Git.** They exist in `.work/clusters/` (`chmod 600`,
+  gitignored) and in the deployer cluster's Secrets. Delete `.work` when done.
+- **Tokens do not expire** (static service account token Secret), which is why
+  re-running is cheap. Rotate by deleting `argocd-manager-token` in the member
+  cluster and re-running `build.sh`.
+- **The UI is ClusterIP-only** behind `port-forward`, with `server.insecure=true` so
+  the forwarded endpoint is plain HTTP on a laptop network. Put TLS and real SSO
+  (re-enable `dex`) in front of it anywhere else.
+- **`argocd-root` syncs with `prune` and `selfHeal`.** Deleting a file under
+  `argocd/applications/` and pushing deletes that project or ApplicationSet — and
+  with an ApplicationSet, everything it generated. Manual edits to those resources
+  in the cluster get reverted.
 
 ## Teardown
 
 ```bash
-# Argo CD and everything it manages on the deployer cluster
 helm uninstall argocd --kube-context kind-deployer -n argocd
-# Manager RBAC in the member clusters
 for c in kind-dev orbstack; do kubectl --context $c delete -f argocd/clusters/manager-rbac.yaml; done
-# Sample workloads, if they should go before the apps themselves do
-kubectl --context kind-dev      -n demo delete ns demo
-kubectl --context orbstack      -n demo delete ns demo
+kubectl --context kind-dev  -n demo delete ns demo
+kubectl --context orbstack  -n demo delete ns demo
 rm -rf .work
 ```
 
-Deleting the `argocd` namespace on the deployer removes the apps on member
-clusters only if their Applications are removed first, since Argo CD refuses to
-delete the last thing managing them. Prefer the order above.
+Remove Argo CD from the deployer cluster before deleting the member clusters'
+RBAC, or leave the namespaces: an Application whose destination vanishes just
+reports unhealthy, but a member cluster whose `argocd-manager` token is gone while
+its Applications still exist will fail to prune.
